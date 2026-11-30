@@ -139,12 +139,12 @@ Registers all SecureAuth HTTP routes on `mux` and returns it. Call this once fro
 
 | Path | Method | Auth | Purpose |
 |---|---|---|---|
-| `/api/server-id` | GET | — | Returns the OPAQUE server ID. |
-| `/api/tls-server-end-point` | GET | — | Returns the SHA-256 of the TLS certificate. |
-| `/api/register/init` | POST | — | Starts an OPAQUE registration. |
-| `/api/login/init` | POST | — | Starts an OPAQUE login (returns KE2 + KSF salt). |
-| `/api/login2` | POST | — | Completes OPAQUE login, issues session cookies. |
-| `/logout` | POST | — | Deletes the session row and clears cookies. |
+| `/api/server-id` | GET | - | Returns the OPAQUE server ID. |
+| `/api/tls-server-end-point` | GET | - | Returns the SHA-256 of the TLS certificate. |
+| `/api/register/init` | POST | - | Starts an OPAQUE registration. |
+| `/api/login/init` | POST | - | Starts an OPAQUE login (returns KE2 + KSF salt). |
+| `/api/login2` | POST | - | Completes OPAQUE login, issues session cookies. |
+| `/logout` | POST | - | Deletes the session row and clears cookies. |
 | `/api/privatekey` | GET | session | Returns the user's encrypted RSA private keys. |
 | `/api/createuser` | POST | `user.create` or bootstrap | Creates a user. |
 | `/api/deleteuser` | POST | `user.delete` | Deletes a user. |
@@ -165,14 +165,14 @@ Registers all SecureAuth HTTP routes on `mux` and returns it. Call this once fro
 | `/api/data/get` | POST | session | Retrieves an encrypted record. |
 | `/api/data/delete` | POST | session | Deletes an encrypted record. |
 | `/api/data/list` | POST | session | Lists records for an authorization. |
-| `/api/bootstrap/credentials` | GET | — | Returns first-run admin credentials (only while uninitialized, and only to loopback callers). |
+| `/api/bootstrap/credentials` | GET | - | Returns first-run admin credentials (only while uninitialized, and only to loopback callers). |
 | `/api/bootstrap/masterkeys-pending` | GET | session | Returns pending masterkeys for the first admin. |
 | `/api/bootstrap/first-user` | POST | session | Commits the first admin's wrapped masterkeys. |
-| `/static/secureauth.mjs` | GET | — | Serves the browser client. |
-| `/static/opaque.mjs` | GET | — | Serves the OPAQUE browser implementation. |
-| `/`, `/login`, `/users`, `/roles`, `/authorizations` | GET | — | Serves the built-in HTML pages. |
+| `/static/secureauth.mjs` | GET | - | Serves the browser client. |
+| `/static/opaque.mjs` | GET | - | Serves the OPAQUE browser implementation. |
+| `/`, `/login`, `/users`, `/roles`, `/authorizations` | GET | - | Serves the built-in HTML pages. |
 
-The handler returned by `SecureAuthAndCommHandler` **must be served over HTTPS** — every route rejects plain HTTP with `403`. It is designed to sit behind a TLS-terminating reverse proxy in production — see [Deployment behind a reverse proxy](#deployment-behind-a-reverse-proxy).
+The handler returned by `SecureAuthAndCommHandler` **must be served over HTTPS** - every route rejects plain HTTP with `403`. It is designed to sit behind a TLS-terminating reverse proxy in production - see [Deployment behind a reverse proxy](#deployment-behind-a-reverse-proxy).
 
 ### `SecureAuth` methods
 
@@ -226,7 +226,7 @@ if err != nil || !ok {
 
 ### Programmatic authorization and role registration
 
-These four methods let a host application declare its own authorizations and roles from Go code, before or after the first admin bootstraps. They exist so that application-specific permissions (`logs.read`, `billing.write`, custom roles like `Auditor`) can be wired up at startup without going through the browser UI, and — crucially — so their masterkeys can be generated and sealed into the first-admin bootstrap payload automatically.
+These four methods let a host application declare its own authorizations and roles from Go code, before or after the first admin bootstraps. They exist so that application-specific permissions (`logs.read`, `billing.write`, custom roles like `Auditor`) can be wired up at startup without going through the browser UI, and - crucially - so their masterkeys can be generated and sealed into the first-admin bootstrap payload automatically.
 
 All four methods are safe to call concurrently with each other and with incoming HTTP requests, and each uses its own SQL transaction.
 
@@ -262,7 +262,7 @@ Registers a role with an explicit ID and links it to the given authorization IDs
 | `id` | Primary key. Must be non-empty and unique. Conventionally `"role-" + name`. |
 | `name` | Role name, as checked by `RequireRole` and shown in the `/roles` UI. Must be non-empty and unique. |
 | `description` | Free-form text. |
-| `authorizationIDs` | Slice of authorization IDs (e.g. `"auth-logs.read"`). Each must already be registered — either a preset or a prior `RegisterAuthorization` call. An unknown ID causes the function to return an error and touch nothing. |
+| `authorizationIDs` | Slice of authorization IDs (e.g. `"auth-logs.read"`). Each must already be registered - either a preset or a prior `RegisterAuthorization` call. An unknown ID causes the function to return an error and touch nothing. |
 
 **Behaviour:**
 
@@ -332,7 +332,7 @@ Custom page templates passed to any `Set*PageTemplate` method must satisfy three
 
 2. **Must not contain any `<script>` tag.** The library injects its own script tags with a per-request CSP nonce. Any `<script>` you write yourself will be blocked by the CSP and will cause `Set*PageTemplate` to return an error.
 
-3. **Must be valid Go `html/template`** — parsed with `template.New(...).Parse(tpl)`. The template is executed with a `nil` data value, so it may not reference `.Field` values. It exists only as a static shell.
+3. **Must be valid Go `html/template`** - parsed with `template.New(...).Parse(tpl)`. The template is executed with a `nil` data value, so it may not reference `.Field` values. It exists only as a static shell.
 
 Minimal valid login template:
 
@@ -376,7 +376,7 @@ All methods below are on `window.SecureAuth` and return Promises.
 await SecureAuth.init();
 ```
 
-Idempotent. Fetches the server ID and TLS endpoint, checks the bootstrap endpoint, and — if the server is uninitialized and no user exists yet — automatically creates the first admin and logs in. You must call this before any other method on a fresh page load. Calling it again is a no-op.
+Idempotent. Fetches the server ID and TLS endpoint, checks the bootstrap endpoint, and - if the server is uninitialized and no user exists yet - automatically creates the first admin and logs in. You must call this before any other method on a fresh page load. Calling it again is a no-op.
 
 ### Authentication
 
@@ -465,7 +465,7 @@ await SecureAuth.addRole({
 
 Creates a role. `authorizations` is an array of **authorization IDs** (`auth-...`), not names. Returns `{ id }`. Requires `role.create`.
 
-Roles can also be declared programmatically from Go with `RegisterRole` / `RegisterRoleByName` — see [Programmatic authorization and role registration](#programmatic-authorization-and-role-registration).
+Roles can also be declared programmatically from Go with `RegisterRole` / `RegisterRoleByName` - see [Programmatic authorization and role registration](#programmatic-authorization-and-role-registration).
 
 #### `updateRole(roleId, changes)`
 
@@ -510,7 +510,7 @@ Creates an authorization, generates a fresh 32-byte masterkey for it, wraps the 
 
 After this call, the caller can immediately use the new authorization with the encrypted data store.
 
-Authorizations can also be declared programmatically from Go with `RegisterAuthorization` / `RegisterAuthorizationByName` — see [Programmatic authorization and role registration](#programmatic-authorization-and-role-registration). Prefer the Go-side API for authorizations that must exist before the first admin bootstraps.
+Authorizations can also be declared programmatically from Go with `RegisterAuthorization` / `RegisterAuthorizationByName` - see [Programmatic authorization and role registration](#programmatic-authorization-and-role-registration). Prefer the Go-side API for authorizations that must exist before the first admin bootstraps.
 
 #### `updateAuthorization(authId, changes)`
 
@@ -593,7 +593,7 @@ Deletes a record. Requires the caller to hold the authorization's permission and
 const { records } = await SecureAuth.listData("auth-logs.read");
 ```
 
-Returns `{ records: [{ id, label, keyVersion, updatedAt }, ...] }` sorted by `updatedAt` descending. The ciphertext is not returned — use `fetchAndDecrypt` for that.
+Returns `{ records: [{ id, label, keyVersion, updatedAt }, ...] }` sorted by `updatedAt` descending. The ciphertext is not returned - use `fetchAndDecrypt` for that.
 
 ### Low-level helpers
 
@@ -649,8 +649,8 @@ A user has exactly one role at a time. You can add custom roles and authorizatio
 
 **Authorizations do two things at once:**
 
-1. They gate API access — a route that requires `user.delete` checks that the session user's role grants an authorization with that name.
-2. They gate the encrypted data store — each authorization has its own masterkey, wrapped for every user who holds it. Permission changes automatically revoke stale shared keys.
+1. They gate API access - a route that requires `user.delete` checks that the session user's role grants an authorization with that name.
+2. They gate the encrypted data store - each authorization has its own masterkey, wrapped for every user who holds it. Permission changes automatically revoke stale shared keys.
 
 When you change a user's role, add or remove authorizations from a role, or delete a role, SecureAuth re-evaluates which shared keys are still justified and revokes the rest.
 
@@ -671,7 +671,7 @@ The credentials and token are written to the server log **once**:
 secureauth: *** FIRST-RUN CREDENTIALS (shown once) ***
 secureauth: admin username: admin-3f9a7c1e
 secureauth: admin password: 6Kp8xQ2vL9wR...
-secureauth: *** store these securely — they will not be shown again ***
+secureauth: *** store these securely - they will not be shown again ***
 secureauth: generated bootstrap token (use X-Bootstrap-Token to create the first user): ...
 ```
 
@@ -681,7 +681,7 @@ The browser client automates the rest: on the first page load against an uniniti
 
 **Loopback restriction:** `/api/bootstrap/credentials` only returns the admin password to callers whose source IP is **loopback**. Requests from a non-loopback source (including requests forwarded by a reverse proxy that adds `X-Forwarded-For`) receive `{ available: false }`. This is a deliberate race-condition guard: on a fresh deployment, without it, anyone who reached the server before the legitimate operator could win the first login and provision their own SuperAdmin account.
 
-Behind a reverse proxy, this means the automatic bootstrap will not fire in a normal browser session. Two workarounds — an SSH tunnel, or a dedicated Nginx `location` block that strips `X-Forwarded-For` for just this endpoint — are documented in [Deployment behind a reverse proxy](#deployment-behind-a-reverse-proxy).
+Behind a reverse proxy, this means the automatic bootstrap will not fire in a normal browser session. Two workarounds - an SSH tunnel, or a dedicated Nginx `location` block that strips `X-Forwarded-For` for just this endpoint - are documented in [Deployment behind a reverse proxy](#deployment-behind-a-reverse-proxy).
 
 **Programmatic bootstrap alternative:** if you would rather not rely on the browser flow, register everything you need from Go (`RegisterAuthorization`, `RegisterRole`) before serving traffic, then create the first admin explicitly. The `RegisterAuthorization` call ensures the sealed bootstrap payload contains a masterkey for every declared authorization, so the first admin's browser client only needs to fetch `/api/bootstrap/masterkeys-pending` and commit once.
 
@@ -783,11 +783,11 @@ secureauth.InitOptions{
 
 `/api/bootstrap/credentials` is the **only** endpoint in the library that inspects the source IP for a security decision. It returns the first-admin credentials to **loopback callers only**, and `{ available: false }` to everyone else. This is intentional: on a fresh deployment, without it, anyone who reaches the server before the legitimate operator could win the first login and provision their own SuperAdmin account.
 
-When Nginx is in front of the app, the peer is `127.0.0.1` (trusted), so `X-Forwarded-For` is honoured, and the effective client IP becomes the browser's public address. The loopback check fails, the automatic bootstrap never fires, and you will see nothing happen in the browser console — the login page loads, `/api/login/init` succeeds, but `/api/bootstrap/credentials` returns `{ available: false }` so no admin is auto-provisioned.
+When Nginx is in front of the app, the peer is `127.0.0.1` (trusted), so `X-Forwarded-For` is honoured, and the effective client IP becomes the browser's public address. The loopback check fails, the automatic bootstrap never fires, and you will see nothing happen in the browser console - the login page loads, `/api/login/init` succeeds, but `/api/bootstrap/credentials` returns `{ available: false }` so no admin is auto-provisioned.
 
 Two ways to reconcile this with a public deployment:
 
-#### Option A — SSH tunnel (recommended, safest)
+#### Option A - SSH tunnel (recommended, safest)
 
 Leave Nginx in place for normal traffic and bootstrap the first admin through a direct loopback connection:
 
@@ -805,7 +805,7 @@ secureauth: first-admin bootstrap complete.
 
 Close the tunnel afterwards. `/api/bootstrap/credentials` will now permanently return `{ available: false }`, and the endpoint is inert.
 
-#### Option B — Strip `X-Forwarded-For` on the bootstrap endpoint only
+#### Option B - Strip `X-Forwarded-For` on the bootstrap endpoint only
 
 Add a dedicated `location` block **before** the catch-all `location /`. Nginx runs on the same host as the app, so if you clear the client-IP headers, the app sees `r.RemoteAddr == "127.0.0.1"` and the loopback check passes:
 
@@ -826,7 +826,7 @@ location = /api/bootstrap/credentials {
 }
 ```
 
-**Trade-off:** during the bootstrap window — the short interval between the first `systemctl start` and your first successful admin login — anyone who knows the URL can read the first-admin credentials. In practice the window is minutes. Complete the bootstrap immediately and the endpoint returns `{ available: false }` forever, at which point the bypass is inert. If that window is unacceptable, use Option A.
+**Trade-off:** during the bootstrap window - the short interval between the first `systemctl start` and your first successful admin login - anyone who knows the URL can read the first-admin credentials. In practice the window is minutes. Complete the bootstrap immediately and the endpoint returns `{ available: false }` forever, at which point the bypass is inert. If that window is unacceptable, use Option A.
 
 ### Full Nginx configuration
 
@@ -872,7 +872,7 @@ server {
     add_header Referrer-Policy strict-origin-when-cross-origin always;
 
     # Upstream talks to the Go app over HTTPS with a self-signed cert.
-    # Turn off verification — the loopback hop is trusted.
+    # Turn off verification - the loopback hop is trusted.
     proxy_ssl_verify       off;
     proxy_ssl_server_name  on;
 
@@ -962,7 +962,7 @@ nc -vz myapp.example.com 443
 
 ### Certificate rotation
 
-SecureAuth binds the SHA-256 of the TLS certificate into the session key derivation. That means **every active session becomes invalid when the certificate changes** — the library detects the mismatch and rejects the session, forcing a fresh login. This is by design and happens at most once per Let's Encrypt renewal cycle (every 60 days if you use `--webroot` with certbot's default). Users see a login prompt and lose nothing.
+SecureAuth binds the SHA-256 of the TLS certificate into the session key derivation. That means **every active session becomes invalid when the certificate changes** - the library detects the mismatch and rejects the session, forcing a fresh login. This is by design and happens at most once per Let's Encrypt renewal cycle (every 60 days if you use `--webroot` with certbot's default). Users see a login prompt and lose nothing.
 
 If you need to keep sessions alive across a certificate rotation, terminate TLS at the proxy with a long-lived certificate (e.g. an internal CA you control) and treat the proxy-to-app hop as the source of truth. The library's `TLSCertificate` option accepts any DER/PEM certificate, not just the one Nginx presents to the world.
 

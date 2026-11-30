@@ -270,15 +270,15 @@ The example above binds to `localhost:8443` and serves HTTPS directly. That is f
 
 ### Why the bootstrap endpoint needs special handling
 
-`/api/bootstrap/credentials` is the only endpoint in the library that deliberately restricts *who* can read it, based on the **source IP address** of the HTTP request. It only discloses the first-admin credentials to loopback callers. This is intentional — see the "First-run bootstrap" section of the README — and exists so that an attacker who reaches your server before you do cannot race you for the first login.
+`/api/bootstrap/credentials` is the only endpoint in the library that deliberately restricts *who* can read it, based on the **source IP address** of the HTTP request. It only discloses the first-admin credentials to loopback callers. This is intentional - see the "First-run bootstrap" section of the README - and exists so that an attacker who reaches your server before you do cannot race you for the first login.
 
 When Nginx is in front of the app, every request arrives from `127.0.0.1` (Nginx itself), but Nginx also adds an `X-Forwarded-For` header carrying the *browser's* real IP. The library's `ClientIP()` helper trusts `X-Forwarded-For` from loopback peers, so the effective client IP becomes the browser's public address, and the loopback check fails.
 
 Result: the login page loads, `/api/login/init` works, but the automatic first-admin bootstrap never fires because `/api/bootstrap/credentials` returns `{"available":false}`.
 
-### Fixing it — two options
+### Fixing it - two options
 
-#### Option A — SSH tunnel (safest)
+#### Option A - SSH tunnel (safest)
 
 Leave Nginx in place for normal traffic, but bootstrap the first admin through a direct loopback connection. On your workstation:
 
@@ -288,7 +288,7 @@ ssh -N -L 8443:127.0.0.1:8443 user@your-server
 
 Leave that terminal open, then open `https://127.0.0.1:8443/login` in your browser. Accept the self-signed cert warning (that is the app's own cert, unchanged). The request reaches the Go process directly, `X-Forwarded-For` is absent, the loopback check passes, and the bootstrap completes. Close the tunnel afterwards; `/api/bootstrap/credentials` will permanently return `{"available":false}` once the record is consumed.
 
-#### Option B — Strip `X-Forwarded-For` on the bootstrap endpoint only
+#### Option B - Strip `X-Forwarded-For` on the bootstrap endpoint only
 
 Add a dedicated `location` block ahead of `location /`. Nginx runs on the same host as the app, so if you clear the client-IP headers the app sees `r.RemoteAddr == "127.0.0.1"` and the loopback check passes.
 

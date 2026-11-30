@@ -1,4 +1,4 @@
-// opaque.mjs — OPAQUE client interoperable with github.com/bytemare/opaque.
+// opaque.mjs - OPAQUE client interoperable with github.com/bytemare/opaque.
 //
 // Default ciphersuite:
 //   OPRF : ristretto255-SHA512
@@ -38,7 +38,7 @@ const OPRF_SUITE = concatBytes(
 );
 const DST_H2G = concatBytes(utf8ToBytes("HashToGroup-"), OPRF_SUITE);
 
-// OPAQUE label tags — must match internal/tag on the Go side
+// OPAQUE label tags - must match internal/tag on the Go side
 const LBL_PREFIX = "OPAQUE-";
 const TAG_MASKING_KEY = "MaskingKey";
 const TAG_AUTH_KEY = "AuthKey";
@@ -170,7 +170,7 @@ export function opaqueDeriveKeyPair(seed, info) {
   throw new Error("opaqueDeriveKeyPair: counter exhausted");
 }
 
-/** DeriveDiffieHellmanKeyPair(seed) — OPAQUE-specific label. */
+/** DeriveDiffieHellmanKeyPair(seed) - OPAQUE-specific label. */
 export function opaqueDeriveDHKeyPair(seed) {
   return opaqueDeriveKeyPair(seed, TAG_DERIVE_DH);
 }
@@ -533,7 +533,7 @@ export async function opaqueFinishLogin({
   const ksfSalt = options.ksfSalt ?? state.ksfSalt;
   if (!ksfSalt || ksfSalt.length === 0) {
     throw new Error(
-      "opaqueFinishLogin: no KSF salt available — the server must " +
+      "opaqueFinishLogin: no KSF salt available - the server must " +
         "return ksfSalt from /api/login/init and it must be passed " +
         "through options.ksfSalt or state.ksfSalt",
     );

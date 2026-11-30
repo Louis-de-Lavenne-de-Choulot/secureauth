@@ -59,6 +59,7 @@ var (
 var hkdfSalt = []byte("SecureAuth HKDF salt v1")
 
 type InitOptions struct {
+ LoginSecurityPolicy func(context.Context)(int,time.Duration,error)
 	MasterKey      []byte
 	ServerID       string
 	BootstrapToken string
@@ -70,6 +71,7 @@ type InitOptions struct {
 }
 
 type SecureAuth struct {
+ loginSecurityPolicy func(context.Context)(int,time.Duration,error)
 	db             *sql.DB
 	masterKey      []byte
 	serverID       []byte
@@ -146,6 +148,7 @@ func Init(dbdriver string, dsn string, opts InitOptions) (*SecureAuth, error) {
 	}
 
 	sa := &SecureAuth{
+ loginSecurityPolicy:opts.LoginSecurityPolicy,
 		db:              db,
 		sessionTTL:      30 * time.Minute,
 		loginAttemptTTL: 2 * time.Minute,
@@ -290,6 +293,7 @@ func (sa *SecureAuth) loadOrGenerateOPAQUEKeyMaterial() error {
 
 func (sa *SecureAuth) createTables() error {
 	stmts := []string{
+		`CREATE TABLE IF NOT EXISTS secureauth_signing_key_history(user_id TEXT NOT NULL,fingerprint TEXT NOT NULL,public_key BYTEA NOT NULL,first_seen TIMESTAMPTZ NOT NULL DEFAULT now(),PRIMARY KEY(user_id,fingerprint))`,
 		`CREATE TABLE IF NOT EXISTS ` + tblUsers + ` (
 			username TEXT PRIMARY KEY,
 			opaque_registration_record BYTEA NOT NULL,
@@ -326,6 +330,10 @@ func (sa *SecureAuth) createTables() error {
 			created_at TIMESTAMPTZ NOT NULL,
 			revoked_at TIMESTAMPTZ,
 			revocation_reason TEXT,
+            signer_id TEXT NOT NULL,
+            signer_public_key BYTEA NOT NULL,
+            signature_context TEXT NOT NULL,
+            signature_version INTEGER NOT NULL DEFAULT 3 CHECK(signature_version=3),
 			PRIMARY KEY (user_id, authorization_id, key_version)
 		)`,
 		`CREATE TABLE IF NOT EXISTS ` + tblRoles + ` (
@@ -358,7 +366,8 @@ func (sa *SecureAuth) createTables() error {
 			paake_transcript_hash BYTEA,
 			client_ephemeral_public_key BYTEA,
 			server_ephemeral_public_key BYTEA,
-			totp_pending BOOLEAN NOT NULL DEFAULT FALSE
+			totp_pending BOOLEAN NOT NULL DEFAULT FALSE,
+ last_activity_at TIMESTAMPTZ NOT NULL DEFAULT now()
 		)`,
 		`CREATE TABLE IF NOT EXISTS ` + tblAudit + ` (
 			id BIGSERIAL PRIMARY KEY,
@@ -427,28 +436,6 @@ func (sa *SecureAuth) createTables() error {
 		if _, err := sa.db.Exec(s); err != nil {
 			return fmt.Errorf("secureauth: create table: %w", err)
 		}
-	}
-
-	// Idempotent column additions for databases that predate a given
-	// column. PostgreSQL-specific IF NOT EXISTS; safe to rerun.
-	migrations := []string{
-		`ALTER TABLE ` + tblUsers + ` ADD COLUMN IF NOT EXISTS opaque_credential_id BYTEA`,
-		`ALTER TABLE ` + tblUsers + ` ADD COLUMN IF NOT EXISTS rsa_signing_public_key BYTEA`,
-		`ALTER TABLE ` + tblUsers + ` ADD COLUMN IF NOT EXISTS encrypted_rsa_signing_private_key BYTEA`,
-		`ALTER TABLE ` + tblUsers + ` ADD COLUMN IF NOT EXISTS signing_key_nonce BYTEA`,
-		`ALTER TABLE ` + tblUsers + ` ADD COLUMN IF NOT EXISTS signing_key_salt BYTEA`,
-		`ALTER TABLE ` + tblUsers + ` ADD COLUMN IF NOT EXISTS signing_key_kdf_info TEXT`,
-		`ALTER TABLE ` + tblUsers + ` ADD COLUMN IF NOT EXISTS ksf_salt BYTEA`,
-		`ALTER TABLE ` + tblSessions + ` ADD COLUMN IF NOT EXISTS paake_transcript_hash BYTEA`,
-		`ALTER TABLE ` + tblServerKeys + ` ADD COLUMN IF NOT EXISTS opaque_server_key_material BYTEA`,
-		`ALTER TABLE ` + tblUsers + ` ADD COLUMN IF NOT EXISTS totp_secret BYTEA`,
-		`ALTER TABLE ` + tblUsers + ` ADD COLUMN IF NOT EXISTS totp_enabled BOOLEAN NOT NULL DEFAULT FALSE`,
-		`ALTER TABLE ` + tblUsers + ` ADD COLUMN IF NOT EXISTS totp_last_step BIGINT NOT NULL DEFAULT 0`,
-		`ALTER TABLE ` + tblSessions + ` ADD COLUMN IF NOT EXISTS totp_pending BOOLEAN NOT NULL DEFAULT FALSE`,
-		`ALTER TABLE ` + tblLoginAttempts + ` ADD COLUMN IF NOT EXISTS purpose TEXT NOT NULL DEFAULT 'login'`,
-	}
-	for _, m := range migrations {
-		_, _ = sa.db.Exec(m)
 	}
 
 	_, _ = sa.db.Exec(
@@ -525,24 +512,23 @@ func (sa *SecureAuth) seedRoles() error {
 
 func (sa *SecureAuth) maybeProvisionFirstAdmin() error {
 	var count int
-	_ = sa.db.QueryRow(`SELECT COUNT(*) FROM ` + tblUsers).Scan(&count)
+	if err := sa.db.QueryRow(`SELECT COUNT(*) FROM ` + tblUsers).Scan(&count); err != nil {
+		return fmt.Errorf("secureauth: count users before bootstrap: %w", err)
+	}
 	if count > 0 {
 		return nil
 	}
 
-	_, _ = sa.db.Exec(`CREATE TABLE IF NOT EXISTS ` + tblBootstrap + ` (
-		id INTEGER PRIMARY KEY CHECK (id = 1),
-		username TEXT NOT NULL,
-		sealed_password BYTEA NOT NULL,
-		sealed_masterkeys BYTEA,
-		consumed BOOLEAN NOT NULL DEFAULT FALSE,
-		created_at TIMESTAMPTZ NOT NULL
-	)`)
-
-	var bsCount int
-	_ = sa.db.QueryRow(`SELECT COUNT(*) FROM ` + tblBootstrap + ` WHERE id = 1 AND consumed = FALSE`).Scan(&bsCount)
-	if bsCount > 0 {
+	var bootstrapConsumed bool
+	err := sa.db.QueryRow(`SELECT consumed FROM ` + tblBootstrap + ` WHERE id = 1`).Scan(&bootstrapConsumed)
+	if err == nil {
+		if bootstrapConsumed {
+			return errors.New("secureauth: bootstrap consumed but no users exist; refusing to generate replacement credentials")
+		}
 		return nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("secureauth: inspect bootstrap state: %w", err)
 	}
 
 	username := os.Getenv("SECUREAUTH_ADMIN_USERNAME")
@@ -581,9 +567,12 @@ func (sa *SecureAuth) maybeProvisionFirstAdmin() error {
 	for authRows.Next() {
 		var id string
 		if err := authRows.Scan(&id); err != nil {
-			continue
+			return fmt.Errorf("secureauth: scan bootstrap authorization: %w", err)
 		}
 		mks = append(mks, authMK{AuthID: id, Masterkey: randomBytes(32)})
+	}
+	if err := authRows.Err(); err != nil {
+		return fmt.Errorf("secureauth: iterate bootstrap authorizations: %w", err)
 	}
 
 	mkMap := make(map[string]string, len(mks))
@@ -644,7 +633,8 @@ func (sa *SecureAuth) seal(plaintext, aad []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	nonce := randNonce()
+	nonce := make([]byte, chacha20poly1305.NonceSizeX)
+	if _, err := rand.Read(nonce); err != nil { return nil, fmt.Errorf("secureauth: generate nonce: %w", err) }
 	ct := aead.Seal(nil, nonce, plaintext, aad)
 	return append(nonce, ct...), nil
 }
@@ -1107,8 +1097,11 @@ func totpVerify(secret []byte, code string, t time.Time) (uint64, bool) {
 	if len(code) != 6 {
 		return 0, false
 	}
-	step := uint64(t.Unix() / 30)
-	candidates := []uint64{step + 1, step, step - 1}
+	seconds := t.Unix()
+	if seconds < 0 { return 0, false }
+	step := uint64(seconds / 30)
+	candidates := []uint64{step + 1, step}
+	if step > 0 { candidates = append(candidates, step - 1) }
 	for _, s := range candidates {
 		if subtle.ConstantTimeCompare([]byte(totpHOTP(secret, s, 6)), []byte(code)) == 1 {
 			return s, true
@@ -1259,6 +1252,9 @@ func (sa *SecureAuth) handleTOTPSetupBegin(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	configured, checkErr := sa.userHasTOTP(sess.UserID)
+	if checkErr != nil { http.Error(w, "internal error", http.StatusInternalServerError); return }
+	if configured { http.Error(w, "disable the existing 2FA factor before enrolling another", http.StatusConflict); return }
 	if sess.TOTPPending {
 		alreadyEnabled, _ := sa.userHasTOTP(sess.UserID)
 		if alreadyEnabled {
@@ -1331,6 +1327,9 @@ func (sa *SecureAuth) handleTOTPSetupFinish(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
+	configured, checkErr := sa.userHasTOTP(sess.UserID)
+	if checkErr != nil { http.Error(w, "internal error", http.StatusInternalServerError); return }
+	if configured { http.Error(w, "disable the existing 2FA factor before enrolling another", http.StatusConflict); return }
 	if sess.TOTPPending {
 		alreadyEnabled, _ := sa.userHasTOTP(sess.UserID)
 		if alreadyEnabled {
@@ -1363,7 +1362,6 @@ func (sa *SecureAuth) handleTOTPSetupFinish(w http.ResponseWriter, r *http.Reque
 		http.Error(w, "invalid or expired challenge", http.StatusBadRequest)
 		return
 	}
-	_, _ = sa.db.Exec(`DELETE FROM `+tblTOTPChallenges+` WHERE id = $1`, req.ChallengeID)
 
 	sealedForChallenge, err := base64.StdEncoding.DecodeString(req.SealedSecret)
 	if err != nil {
@@ -1393,19 +1391,21 @@ func (sa *SecureAuth) handleTOTPSetupFinish(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	_, err = sa.db.Exec(
-		`UPDATE `+tblUsers+`
-		 SET totp_secret = $1, totp_enabled = TRUE, totp_last_step = $2
-		 WHERE username = $3`,
-		innerSealed, matchedStep, sess.UserID,
-	)
-	if err != nil {
-		http.Error(w, "internal error", http.StatusInternalServerError)
-		return
-	}
-	_, _ = sa.db.Exec(
-		`UPDATE `+tblSessions+` SET totp_pending = FALSE WHERE session_id = $1`, sess.SessionID,
-	)
+	tx, err := sa.db.BeginTx(r.Context(), nil)
+	if err != nil { http.Error(w, "internal error", http.StatusInternalServerError); return }
+	defer tx.Rollback()
+	var consumed string
+	err = tx.QueryRow(`DELETE FROM `+tblTOTPChallenges+` WHERE id=$1 AND session_id=$2 AND expires_at>NOW() RETURNING id`,req.ChallengeID,sess.SessionID).Scan(&consumed)
+	if err != nil { http.Error(w, "invalid or expired challenge", http.StatusBadRequest); return }
+	result, err := tx.Exec(`UPDATE `+tblUsers+` SET totp_secret=$1,totp_enabled=TRUE,totp_last_step=$2 WHERE username=$3 AND totp_enabled=FALSE`,innerSealed,matchedStep,sess.UserID)
+	if err != nil { http.Error(w, "internal error", http.StatusInternalServerError); return }
+	rows, _ := result.RowsAffected()
+	if rows != 1 { http.Error(w, "2FA already configured", http.StatusConflict); return }
+	result, err = tx.Exec(`UPDATE `+tblSessions+` SET totp_pending=FALSE WHERE session_id=$1 AND user_id=$2 AND expires_at>NOW()`,sess.SessionID,sess.UserID)
+	if err != nil { http.Error(w, "internal error", http.StatusInternalServerError); return }
+	rows, _ = result.RowsAffected()
+	if rows != 1 { http.Error(w, "session expired", http.StatusUnauthorized); return }
+	if err=tx.Commit();err!=nil { http.Error(w, "internal error", http.StatusInternalServerError); return }
 
 	sa.appendAudit(sess.UserID, "2fa.setup", "", "allow", ip, "")
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
@@ -1481,9 +1481,10 @@ func (sa *SecureAuth) handleTOTPVerify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	_, _ = sa.db.Exec(
-		`UPDATE `+tblSessions+` SET totp_pending = FALSE WHERE session_id = $1`, sess.SessionID,
-	)
+	result, err := sa.db.Exec(`UPDATE `+tblSessions+` SET totp_pending=FALSE WHERE session_id=$1 AND user_id=$2 AND expires_at>NOW() AND totp_pending=TRUE`,sess.SessionID,sess.UserID)
+	if err!=nil { http.Error(w, "internal error", http.StatusInternalServerError); return }
+	updated, _ := result.RowsAffected()
+	if updated!=1 { http.Error(w, "session expired or already verified", http.StatusUnauthorized); return }
 	sa.appendAudit(sess.UserID, "2fa.verify", "", "allow", ip, "")
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
@@ -1579,6 +1580,9 @@ func (sa *SecureAuth) handleTOTPDisable(w http.ResponseWriter, r *http.Request) 
 // ---------------------------------------------------------------------------
 
 func SecureAuthAndCommHandler(sa *SecureAuth, mux *http.ServeMux) http.Handler {
+
+	mux.HandleFunc("/api/user-directory", sa.wrap(sa.loadSession(sa.handleUserDirectory), false))
+	mux.HandleFunc("/api/session-context", sa.wrap(sa.loadSession(sa.handleSessionContext), false))
 	mux.HandleFunc("/api/server-id", sa.wrap(sa.handleServerID, false))
 	mux.HandleFunc("/api/tls-server-end-point", sa.wrap(sa.handleTlsServerEndPoint, false))
 	mux.HandleFunc("/api/register/init", sa.wrap(sa.handleRegisterInit, false))
@@ -1922,7 +1926,7 @@ func (sa *SecureAuth) loadSession(next func(http.ResponseWriter, *http.Request, 
 	return func(w http.ResponseWriter, r *http.Request) {
 		sess, err := sa.loadSessionInfo(r)
 		if err != nil {
-			http.Error(w, "unauthorized: "+err.Error(), http.StatusUnauthorized)
+			sa.respondSessionFailure(w, err)
 			return
 		}
 		if sess.TOTPPending {
@@ -1957,7 +1961,7 @@ func (sa *SecureAuth) requirePermission(permission string, next http.HandlerFunc
 		sess, err := sa.loadSessionInfo(r)
 		if err != nil {
 			sa.appendAudit("", "authorize", permission, "deny", sa.clientIP(r), err.Error())
-			http.Error(w, "Forbidden", http.StatusForbidden)
+			sa.respondSessionFailure(w, err)
 			return
 		}
 		if sess.TOTPPending {
@@ -1976,6 +1980,8 @@ func (sa *SecureAuth) requirePermission(permission string, next http.HandlerFunc
 	}
 }
 
+type bootstrapCreateContextKey struct{}
+
 func (sa *SecureAuth) requirePermissionOrBootstrap(permission string, next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		hasUsers, err := sa.hasRegisteredUsers(r.Context())
@@ -1985,20 +1991,24 @@ func (sa *SecureAuth) requirePermissionOrBootstrap(permission string, next http.
 		}
 
 		if !hasUsers {
-			got := r.Header.Get("X-Bootstrap-Token")
+			owner,_:=r.Context().Value(verifiedBootstrapOwnerKey{}).(string)
+            if owner!=""{r=r.WithContext(context.WithValue(r.Context(),bootstrapCreateContextKey{},true));next(w,r);return}
+            got := r.Header.Get("X-Bootstrap-Token")
 			if subtle.ConstantTimeCompare([]byte(got), sa.bootstrapToken) != 1 {
 				http.Error(w, "Forbidden", http.StatusForbidden)
 				return
 			}
-			next(w, r)
-			return
+            r=r.WithContext(context.WithValue(r.Context(),bootstrapCreateContextKey{},true))
+            next(w,r)
+            return
 		}
 
 		sess, err := sa.loadSessionInfo(r)
 		if err != nil {
-			http.Error(w, "Forbidden: Invalid permissions or bootstrap already complete", http.StatusForbidden)
+			sa.respondSessionFailure(w, err)
 			return
 		}
+        if sess.TOTPPending{sa.respondTOTPRequired(w,sess.UserID);return}
 		ok, err := sa.userHasPermission(sess.UserID, permission)
 		if err != nil || !ok {
 			http.Error(w, "Forbidden: Invalid permissions or bootstrap already complete", http.StatusForbidden)
@@ -2013,7 +2023,7 @@ func (sa *SecureAuth) RequireRole(role string, next http.HandlerFunc) http.Handl
 	return func(w http.ResponseWriter, r *http.Request) {
 		sess, err := sa.loadSessionInfo(r)
 		if err != nil {
-			http.Error(w, "Forbidden", http.StatusForbidden)
+			sa.respondSessionFailure(w, err)
 			return
 		}
 		ok, err := sa.userHasRole(sess.UserID, role)
@@ -2253,6 +2263,7 @@ func (sa *SecureAuth) startLoginInit(w http.ResponseWriter, r *http.Request, use
 		return
 	}
 
+ if !sa.enforceLoginLockout(w,r,username){return}
 	ip := sa.clientIP(r)
 	if !sa.rl.allow("login-init-ip:"+ip, 10, 1.0/60.0) ||
 		!sa.rl.allow("login-init-user:"+username, 5, 1.0/60.0) {
@@ -2454,6 +2465,7 @@ func (sa *SecureAuth) finishLogin2(w http.ResponseWriter, r *http.Request, purpo
 		sa.genericAuthFailure(w)
 		return
 	}
+ if !sa.enforceLoginLockout(w,r,username){return}
 	if time.Now().After(expires) {
 		_, _ = sa.db.Exec(`DELETE FROM `+tblLoginAttempts+` WHERE id = $1`, req.LoginAttemptID)
 		sa.genericAuthFailure(w)
@@ -2748,6 +2760,16 @@ func (sa *SecureAuth) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+ bootstrap,_:=r.Context().Value(bootstrapCreateContextKey{}).(bool)
+ if owner,_:=r.Context().Value(verifiedBootstrapOwnerKey{}).(string);owner!=""&&req.Username!=owner{http.Error(w,"bootstrap owner mismatch",403);return}
+ sess:=sessionFrom(r);if sess==nil&&!bootstrap{http.Error(w,"unauthorized",401);return}
+ callerSuper:=bootstrap
+ if !bootstrap{var err error;callerSuper,err=sa.userHasRole(sess.UserID,"SuperAdmin");if err!=nil{http.Error(w,"internal error",500);return}}
+ if !callerSuper{
+  held,err:=sa.rolesOfUser(sess.UserID);if err!=nil{http.Error(w,"internal error",500);return}
+  set:=map[string]bool{};for _,role:=range held{set[role]=true}
+  for _,role:=range roleNames{if !set[role]||role=="SuperAdmin"{http.Error(w,"cannot grant an unheld role",403);return}}
+ }
 	ksfSalt, err := base64.StdEncoding.DecodeString(req.KSFSalt)
 	if err != nil || len(ksfSalt) == 0 {
 		http.Error(w, "bad request: ksf_salt required", http.StatusBadRequest)
@@ -2795,12 +2817,17 @@ func (sa *SecureAuth) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 	signNonce, _ := base64.StdEncoding.DecodeString(req.SigningKeyNonce)
 	signSalt, _ := base64.StdEncoding.DecodeString(req.SigningKeySalt)
 
+ if len(signPub)==0||len(signEncPriv)<16||len(signNonce)!=24||len(signSalt)!=32||len(nonce)!=24||len(salt)!=32{http.Error(w,"both RSA key pairs are required",400);return}
+ if _,err=x509.ParsePKIXPublicKey(signPub);err!=nil{http.Error(w,"invalid signing key",400);return}
 	tx, err := sa.db.BeginTx(r.Context(), nil)
 	if err != nil {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
 	defer tx.Rollback()
+ if _,err=tx.Exec(`SELECT pg_advisory_xact_lock(74211920261122)`);err!=nil{http.Error(w,"internal error",500);return}
+ if bootstrap{var count int;if err=tx.QueryRow(`SELECT count(*) FROM `+tblUsers).Scan(&count);err!=nil{http.Error(w,"internal error",500);return};if count!=0{http.Error(w,"bootstrap already complete",409);return};if _,err=tx.Exec(`UPDATE `+tblBootstrap+` SET username=$1 WHERE id=1 AND NOT consumed`,req.Username);err!=nil{http.Error(w,"bootstrap unavailable",500);return}}
+
 
 	_, _ = tx.Exec(`DELETE FROM `+tblPendingRegs+` WHERE id = $1`, req.PendingRegID)
 
@@ -2829,11 +2856,13 @@ func (sa *SecureAuth) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 
 	for _, roleName := range roleNames {
 		roleID := "role-" + roleName
-		_, _ = tx.Exec(
+		if _, err := tx.Exec(
 			`INSERT INTO `+tblUserRoles+` (user_id, role_id) VALUES ($1, $2)
-			 ON CONFLICT DO NOTHING`,
-			req.Username, roleID,
-		)
+			 ON CONFLICT DO NOTHING`, req.Username, roleID,
+		); err != nil {
+			http.Error(w, "role assignment failed", http.StatusInternalServerError)
+			return // Roll back user creation as well: never commit an unprivileged bootstrap admin.
+		}
 	}
 
 	if err := revokeStaleSharedKeysTx(tx, now); err != nil {
@@ -2867,6 +2896,11 @@ func (sa *SecureAuth) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+ sess:=sessionFrom(r);if sess==nil{http.Error(w,"unauthorized",401);return}
+ targetSuper,err:=sa.userHasRole(req.UserID,"SuperAdmin");if err!=nil{http.Error(w,"internal error",500);return}
+ if targetSuper{http.Error(w,"remove the SuperAdmin role before deleting this account",409);return}
+ if !sa.checkReauthToken(sess.UserID,r.Header.Get("X-Reauth-Token")){http.Error(w,"re-authentication required",403);return}
+ defer sa.consumeReauthToken(sess.UserID,r.Header.Get("X-Reauth-Token"))
 	now := time.Now().UTC()
 	tx, err := sa.db.BeginTx(r.Context(), nil)
 	if err != nil {
@@ -2935,7 +2969,7 @@ func (sa *SecureAuth) handleGetUsers(w http.ResponseWriter, r *http.Request) {
 				_ = roleRows.Scan(&rn)
 				roles = append(roles, rn)
 			}
-			roleRows.Close()
+			recordCleanupError(roleRows.Close())
 		}
 		users = append(users, map[string]interface{}{
 			"username":       username,
@@ -3009,6 +3043,8 @@ func (sa *SecureAuth) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
+ targetIsSuper,terr:=sa.userHasRole(req.UserID,"SuperAdmin");if terr!=nil{http.Error(w,"internal error",500);return}
+ if targetIsSuper&&!callerIsSuper{http.Error(w,"cannot modify a SuperAdmin account",403);return}
 	if !callerIsSuper && roleChange {
 		callerRoles, err := sa.rolesOfUser(sess.UserID)
 		if err != nil {
@@ -3169,11 +3205,12 @@ func (sa *SecureAuth) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 // ---------------------------------------------------------------------------
 
 type shareKeysRequest struct {
-	UserID          string `json:"userId"`
-	AuthorizationID string `json:"authorizationId"`
-	WrappedKey      string `json:"wrappedKey"`
-	AdminSignature  string `json:"adminSignature"`
-	KeyVersion      int    `json:"keyVersion"`
+	SignatureContext string `json:"signatureContext"`
+	UserID           string `json:"userId"`
+	AuthorizationID  string `json:"authorizationId"`
+	WrappedKey       string `json:"wrappedKey"`
+	AdminSignature   string `json:"adminSignature"`
+	KeyVersion       int    `json:"keyVersion"`
 }
 
 func (sa *SecureAuth) handleShareKeys(w http.ResponseWriter, r *http.Request) {
@@ -3185,6 +3222,12 @@ func (sa *SecureAuth) handleShareKeys(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
+	}
+	for _, prefix := range []string{"auth-drive-", "auth-client-", "auth-fiche-", "auth-conv-", "auth-mailbox-"} {
+		if strings.HasPrefix(req.AuthorizationID, prefix) {
+			http.Error(w, "resource key grants require the resource API", 409)
+			return
+		}
 	}
 	sess := sessionFrom(r)
 	if sess == nil {
@@ -3218,8 +3261,12 @@ func (sa *SecureAuth) handleShareKeys(w http.ResponseWriter, r *http.Request) {
 	wrapped, _ := base64.StdEncoding.DecodeString(req.WrappedKey)
 	sig, _ := base64.StdEncoding.DecodeString(req.AdminSignature)
 
-	digest := sha256.Sum256(wrapped)
-	if err := rsa.VerifyPSS(rsaPub, crypto.SHA256, digest[:], sig, nil); err != nil {
+	if err := ValidateKeyContext(req.SignatureContext, r.Host, req.AuthorizationID, userID, EnvelopeRole(req.AuthorizationID), int64(req.KeyVersion), req.WrappedKey); err != nil {
+		http.Error(w, "invalid key context", 400)
+		return
+	}
+	digest := sha256.Sum256([]byte(req.SignatureContext))
+	if err := rsa.VerifyPSS(rsaPub, crypto.SHA256, digest[:], sig, &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash}); err != nil {
 		sa.appendAudit(sess.UserID, "sharekeys.write", req.AuthorizationID,
 			"deny", sa.clientIP(r), "bad signature")
 		http.Error(w, "bad signature", http.StatusBadRequest)
@@ -3285,9 +3332,9 @@ func (sa *SecureAuth) handleShareKeys(w http.ResponseWriter, r *http.Request) {
 	_, err = tx.Exec(
 		`INSERT INTO `+tblSharedKeys+`
 		 (user_id, authorization_id, wrapped_key, admin_signature,
-		  key_version, created_at)
-		 VALUES ($1, $2, $3, $4, $5, $6)`,
-		userID, req.AuthorizationID, wrapped, sig, req.KeyVersion, now,
+		  key_version, created_at,signer_id,signer_public_key,signature_context,signature_version)
+		 VALUES ($1, $2, $3, $4, $5, $6,$7,$8,$9,3)`,
+		userID, req.AuthorizationID, wrapped, sig, req.KeyVersion, now, sess.UserID, signPubBytes, req.SignatureContext,
 	)
 	if err != nil {
 		http.Error(w, "internal error", http.StatusInternalServerError)
@@ -3355,23 +3402,41 @@ func (sa *SecureAuth) handleGetWrappedMasterkey(w http.ResponseWriter, r *http.R
 		return
 	}
 
-	var wrapped []byte
-	var keyVersion int
-	err = sa.db.QueryRow(
-		`SELECT wrapped_key, key_version FROM `+tblSharedKeys+`
-		 WHERE user_id = $1 AND authorization_id = $2 AND revoked_at IS NULL
-		 ORDER BY key_version DESC LIMIT 1`,
-		sess.UserID, req.AuthorizationID,
-	).Scan(&wrapped, &keyVersion)
+	var wrapped, signature, pub []byte
+	var signer, signatureContext sql.NullString
+	var keyVersion, signatureVersion int
+	err = sa.db.QueryRow(`SELECT wrapped_key,key_version,admin_signature,signer_id,signer_public_key,signature_context,signature_version FROM `+tblSharedKeys+` WHERE user_id=$1 AND authorization_id=$2 AND revoked_at IS NULL ORDER BY key_version DESC LIMIT 1`, sess.UserID, req.AuthorizationID).Scan(&wrapped, &keyVersion, &signature, &signer, &pub, &signatureContext, &signatureVersion)
 	if err != nil {
-		http.Error(w, "not found", http.StatusNotFound)
+		http.Error(w, "key unavailable", http.StatusNotFound)
 		return
 	}
-
+	if signatureVersion != 3 || !signer.Valid || len(pub) == 0 || ValidateKeyContext(signatureContext.String, r.Host, req.AuthorizationID, sess.UserID, EnvelopeRole(req.AuthorizationID), int64(keyVersion), base64.StdEncoding.EncodeToString(wrapped)) != nil {
+		http.Error(w, "invalid contextual key envelope", 409)
+		return
+	}
+	signed := []byte(signatureContext.String)
+	parsed, parseErr := x509.ParsePKIXPublicKey(pub)
+	if parseErr != nil {
+		http.Error(w, "invalid signing key", 409)
+		return
+	}
+	rsaPub, ok := parsed.(*rsa.PublicKey)
+	digest := sha256.Sum256(signed)
+	if !ok || rsa.VerifyPSS(rsaPub, crypto.SHA256, digest[:], signature, &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash}) != nil {
+		http.Error(w, "invalid envelope signature", 409)
+		return
+	}
 	sa.appendAudit(sess.UserID, "masterkey.get", req.AuthorizationID, "allow", sa.clientIP(r), "")
 	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"wrappedKey": base64.StdEncoding.EncodeToString(wrapped),
-		"keyVersion": keyVersion,
+		"wrappedKey":       base64.StdEncoding.EncodeToString(wrapped),
+		"keyVersion":       keyVersion,
+		"adminSignature":   base64.StdEncoding.EncodeToString(signature),
+		"signerId":         signer.String,
+		"signatureVersion": signatureVersion,
+		"signatureContext": signatureContext.String,
+		"signerPublicKey":  base64.StdEncoding.EncodeToString(pub),
+		"authorizationId":  req.AuthorizationID,
+		"recipientId":      sess.UserID,
 	})
 }
 
@@ -3902,7 +3967,10 @@ func (sa *SecureAuth) handleBootstrapCredentials(w http.ResponseWriter, r *http.
 	}
 
 	var count int
-	_ = sa.db.QueryRow(`SELECT COUNT(*) FROM ` + tblUsers).Scan(&count)
+	if err := sa.db.QueryRow(`SELECT COUNT(*) FROM ` + tblUsers).Scan(&count); err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
 	if count > 0 {
 		notAvailable()
 		return
@@ -3947,6 +4015,10 @@ func (sa *SecureAuth) handleBootstrapFirstUser(w http.ResponseWriter, r *http.Re
 		return
 	}
 
+ var owner string
+ if err=sa.db.QueryRow(`SELECT username FROM `+tblBootstrap+` WHERE id=1`).Scan(&owner);err!=nil||owner!=sess.UserID{http.Error(w,"forbidden",403);return}
+ allowed,roleErr:=sa.userHasRole(sess.UserID,"SuperAdmin");if roleErr!=nil||!allowed{http.Error(w,"forbidden",403);return}
+
 	var consumed bool
 	err = sa.db.QueryRow(
 		`SELECT consumed FROM ` + tblBootstrap + ` WHERE id = 1`,
@@ -3958,10 +4030,11 @@ func (sa *SecureAuth) handleBootstrapFirstUser(w http.ResponseWriter, r *http.Re
 
 	var req struct {
 		WrappedKeys []struct {
-			AuthorizationID string `json:"authorizationId"`
-			WrappedKey      string `json:"wrappedKey"`
-			AdminSignature  string `json:"adminSignature"`
-			KeyVersion      int    `json:"keyVersion"`
+			AuthorizationID  string `json:"authorizationId"`
+			SignatureContext string `json:"signatureContext"`
+			WrappedKey       string `json:"wrappedKey"`
+			AdminSignature   string `json:"adminSignature"`
+			KeyVersion       int    `json:"keyVersion"`
 		} `json:"wrappedKeys"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -4000,8 +4073,12 @@ func (sa *SecureAuth) handleBootstrapFirstUser(w http.ResponseWriter, r *http.Re
 	for _, wk := range req.WrappedKeys {
 		wrapped, _ := base64.StdEncoding.DecodeString(wk.WrappedKey)
 		sig, _ := base64.StdEncoding.DecodeString(wk.AdminSignature)
-		digest := sha256.Sum256(wrapped)
-		if err := rsa.VerifyPSS(rsaPub, crypto.SHA256, digest[:], sig, nil); err != nil {
+		if err := ValidateKeyContext(wk.SignatureContext, r.Host, wk.AuthorizationID, sess.UserID, EnvelopeRole(wk.AuthorizationID), int64(wk.KeyVersion), wk.WrappedKey); err != nil {
+			http.Error(w, "invalid key context", 400)
+			return
+		}
+		digest := sha256.Sum256([]byte(wk.SignatureContext))
+		if err := rsa.VerifyPSS(rsaPub, crypto.SHA256, digest[:], sig, &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash}); err != nil {
 			sa.appendAudit(sess.UserID, "bootstrap.first-user", wk.AuthorizationID,
 				"deny", sa.clientIP(r), "bad signature")
 			http.Error(w, "bad signature for authorizationId="+wk.AuthorizationID, http.StatusBadRequest)
@@ -4014,9 +4091,9 @@ func (sa *SecureAuth) handleBootstrapFirstUser(w http.ResponseWriter, r *http.Re
 		)
 		_, err = tx.Exec(
 			`INSERT INTO `+tblSharedKeys+`
-			 (user_id, authorization_id, wrapped_key, admin_signature, key_version, created_at)
-			 VALUES ($1, $2, $3, $4, $5, $6)`,
-			sess.UserID, wk.AuthorizationID, wrapped, sig, wk.KeyVersion, now,
+			 (user_id, authorization_id, wrapped_key, admin_signature, key_version, created_at,signer_id,signer_public_key,signature_context,signature_version)
+			 VALUES ($1, $2, $3, $4, $5, $6,$7,$8,$9,3)`,
+			sess.UserID, wk.AuthorizationID, wrapped, sig, wk.KeyVersion, now, sess.UserID, signPubBytes, wk.SignatureContext,
 		)
 		if err != nil {
 			http.Error(w, "internal error", http.StatusInternalServerError)
@@ -4047,6 +4124,10 @@ func (sa *SecureAuth) handleBootstrapMasterkeysPending(w http.ResponseWriter, r 
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
+
+ var owner string
+ if err=sa.db.QueryRow(`SELECT username FROM `+tblBootstrap+` WHERE id=1`).Scan(&owner);err!=nil||owner!=sess.UserID{http.Error(w,"forbidden",403);return}
+ allowed,roleErr:=sa.userHasRole(sess.UserID,"SuperAdmin");if roleErr!=nil||!allowed{http.Error(w,"forbidden",403);return}
 
 	var consumed bool
 	var sealedMK []byte
@@ -5259,3 +5340,23 @@ const defaultTOTPSetupHTML = `<!doctype html>
 {totpsetupjs}
 </body>
 </html>`
+
+func (sa *SecureAuth) respondSessionInvalid(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusUnauthorized)
+	_ = json.NewEncoder(w).Encode(map[string]string{"error": "session_invalid", "message": "Session expiree ou invalide. Veuillez vous reconnecter."})
+}
+
+func (sa *SecureAuth) respondSessionFailure(w http.ResponseWriter, err error) {
+	if errors.Is(err, sql.ErrNoRows) || err.Error() == "session expired" || err.Error() == "no session cookie" {
+		sa.respondSessionInvalid(w)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusServiceUnavailable)
+	_ = json.NewEncoder(w).Encode(map[string]string{"error": "session_check_unavailable", "message": "Verification de session indisponible. Reessayez."})
+}
+
+// Historical rows did not retain a signer id. Recover it by verifying the
+// existing signature, never by guessing an owner or trusting an arbitrary id.

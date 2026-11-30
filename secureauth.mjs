@@ -1,4 +1,4 @@
-// secureauth.mjs — browser client for the SecureAuth library.
+// secureauth.mjs - browser client for the SecureAuth library.
 //
 // OPAQUE protocol is delegated to ./opaque.mjs (byte-compatible with
 // github.com/bytemare/opaque, ristretto255-SHA512 / SHA-512 / Argon2id).
@@ -51,6 +51,74 @@ const state = {
   // Short-lived reauth token; cleared on logout.
   reauthToken: null,
 };
+
+// Reload continuity: private material is AES-GCM encrypted with a non-extractable
+// wrapping CryptoKey, scoped to this tab and the exact authenticated server session.
+// Ciphertext stays in tab-scoped sessionStorage; IndexedDB holds only the wrapping key.
+// The capability is deleted on lock/logout and never restores content masterkeys.
+const RESUME_SLOT = 'sealspace.crypto-resume.v1:' + new URL(import.meta.url).host;
+function resumeDB() {
+ return new Promise((resolve,reject)=>{
+  const q=indexedDB.open('sealspace-session-keys-v1',1);
+  q.onupgradeneeded=()=>q.result.createObjectStore('sessions');
+  q.onsuccess=()=>resolve(q.result);q.onerror=()=>reject(q.error);
+ });
+}
+async function resumeStore(mode, action) {
+ const db=await resumeDB();
+ try{return await new Promise((resolve,reject)=>{
+  const tx=db.transaction('sessions',mode),req=action(tx.objectStore('sessions'));
+  tx.oncomplete=()=>resolve(req.result);tx.onerror=()=>reject(tx.error);tx.onabort=()=>reject(tx.error);
+ });}finally{db.close();}
+}
+export async function forgetReloadSession() {
+ let id;try{const saved=JSON.parse(sessionStorage.getItem(RESUME_SLOT)||'null');id=saved?.id;sessionStorage.removeItem(RESUME_SLOT);}catch{try{sessionStorage.removeItem(RESUME_SLOT);}catch{}}
+ if(id)try{await resumeStore('readwrite',s=>s.delete(id));}catch{}
+}
+export async function saveReloadSession() {
+ if(!state.userID||!state.rsaPrivateKey||!state.rsaSigningKey)return false;
+ try {
+  const live=await jsonFetch('/api/session-context');
+  if(live.username!==state.userID)return false;
+  const previous=JSON.parse(sessionStorage.getItem(RESUME_SLOT)||'null');
+  const id=previous?.id||crypto.randomUUID();
+  const wrapKey=await crypto.subtle.generateKey({name:'AES-GCM',length:256},false,['encrypt','decrypt']);
+  const nonce=randomBytes(12),payload=SecureAuth.exportSession();
+  if(!payload)return false;
+  const plain=utf8(JSON.stringify(payload));
+  let ciphertext;
+  try{ciphertext=await crypto.subtle.encrypt({name:'AES-GCM',iv:nonce,additionalData:utf8(live.fingerprint)},wrapKey,plain);}finally{plain.fill(0);}
+  await resumeStore('readwrite',s=>s.put({userID:state.userID,fingerprint:live.fingerprint,
+   wrapKey,expires:Date.now()+12*60*60*1000},id));
+  sessionStorage.setItem(RESUME_SLOT,JSON.stringify({id,nonce:b64encode(nonce),ciphertext:b64encode(new Uint8Array(ciphertext))}));
+  return true;
+ }catch{return false;}
+}
+export async function restoreReloadSession() {
+ if(state.userID&&state.rsaPrivateKey&&state.rsaSigningKey)return true;
+ try {
+  const saved=JSON.parse(sessionStorage.getItem(RESUME_SLOT)||'null');if(!saved?.id)return false;const id=saved.id;
+  const [rec,live]=await Promise.all([resumeStore('readonly',s=>s.get(id)),jsonFetch('/api/session-context')]);
+  if(!rec||rec.expires<Date.now()||rec.userID!==live.username||rec.fingerprint!==live.fingerprint||
+   !rec.wrapKey||rec.wrapKey.extractable){await forgetReloadSession();return false;}
+  const plain=new Uint8Array(await crypto.subtle.decrypt({name:'AES-GCM',iv:b64decode(saved.nonce),additionalData:utf8(live.fingerprint)},rec.wrapKey,b64decode(saved.ciphertext)));
+  try {
+   const payload=JSON.parse(new TextDecoder().decode(plain));
+   if(payload.userID!==live.username)throw new Error('Session identity mismatch');
+   return await SecureAuth.importSession(payload);
+  }finally{plain.fill(0);}
+ }catch{await forgetReloadSession();return false;}
+}
+
+export async function forgetUnlockedSession(){
+ await forgetReloadSession();
+ zeroise(state.sessionKeyRaw,state.rsaPrivateKeyPkcs8,state.rsaSigningKeyPkcs8,state.pendingExportKey);
+ for(const key of Object.values(state.masterkeyCache))key?.fill?.(0);
+ state.masterkeyCache={};state.sessionKeyRaw=null;state.sessionId=null;state.userID=null;
+ state.rsaPrivateKey=null;state.rsaSigningKey=null;state.rsaPublicKey=null;
+ state.rsaPrivateKeyPkcs8=null;state.rsaSigningKeyPkcs8=null;state.pendingExportKey=null;state.reauthToken=null;
+ pendingExportKeyCryptoKey=null;
+}
 
 // Module-scope, non-exported slot for the non-extractable HKDF CryptoKey
 // derived from the OPAQUE export key during a TOTP-pending login. This is
@@ -120,8 +188,10 @@ async function loadAndImportPrivateKeys(deriveFn) {
     );
   }
 
+  if(!state.rsaSigningKey)throw new Error('Account signing key is missing. Both RSA key pairs are required.');
+  await saveReloadSession();
   try {
-    const users = await jsonFetch("/api/getusers", {});
+    const users = await jsonFetch("/api/user-directory");
     const me = (users.users || []).find((u) => u.username === state.userID);
     if (me) {
       state.rsaPublicKey = await crypto.subtle.importKey(
@@ -251,6 +321,71 @@ export async function hmacSha256(keyBytes, msgBytes) {
   return new Uint8Array(await crypto.subtle.sign("HMAC", key, msgBytes));
 }
 
+// All key-bearing requests are contextualized at the transport boundary.
+// IDs are allocated before encryption publication, never inferred afterwards.
+export async function signKeyEnvelope(authId,userId,role,version,wrappedKey,host=new URL(import.meta.url).host){
+ if(!authId||!userId||!['member','admin','authorization'].includes(role)||!Number.isSafeInteger(version)||version<1||version>2147483647)throw new Error('SecureAuth: invalid key context');
+ const signatureContext=JSON.stringify(['sealspace-key-v3',host.toLowerCase(),authId,userId,role,version,wrappedKey]);
+ const signature=await rsaSignWrapped(utf8(signatureContext),state.rsaSigningKey);
+ return {signatureContext,adminSignature:b64encode(signature),keyVersion:version};
+}
+export async function prepareResourceRequest(path,body,host=new URL(import.meta.url).host){
+ if(!body||typeof body!=='object')return body;
+ const b=structuredClone(body),route=new URL(path,'https://'+host).pathname;
+ const allocate=async(object,kind)=>{const reserved=await jsonFetch('/api/workspaces/resource-ids',{kind,id:object.id||''});object.id=reserved.id;return object.id;};
+ const sign=async(entry,auth,user=entry.user_id,role=entry.role,version=entry.key_version||1)=>{
+  if(!entry?.wrapped_key)return;
+  const signed=await signKeyEnvelope(auth,user,role,version,entry.wrapped_key,host);
+  entry.admin_signature=signed.adminSignature;entry.signature_context=signed.signatureContext;entry.key_version=version;
+ };
+ const list=async(entries,prefix,version=1)=>{for(const e of entries||[])await sign(e,prefix+'-'+e.role,e.user_id,e.role,version);};
+ if(route==='/api/sharekeys'){
+  const user=b.userId||state.userID,role=b.authorizationId.endsWith('-admin')?'admin':b.authorizationId.endsWith('-member')?'member':'authorization';
+  Object.assign(b,await signKeyEnvelope(b.authorizationId,user,role,b.keyVersion||1,b.wrappedKey,host));return b;
+ }
+ if(Array.isArray(b.wrappedKeys)){
+  for(const entry of b.wrappedKeys){const role=entry.authorizationId.endsWith('-admin')?'admin':entry.authorizationId.endsWith('-member')?'member':'authorization';Object.assign(entry,await signKeyEnvelope(entry.authorizationId,state.userID,role,entry.keyVersion||1,entry.wrappedKey,host));}
+  return b;
+ }
+ let match;
+ if(route==='/api/workspaces/clients'){if(b.wrapped_keys)await list(b.wrapped_keys,'auth-client-'+await allocate(b,'client'));}
+ else if((match=route.match(/^\/api\/workspaces\/clients\/([^/]+)\/fiches$/))){if(b.wrapped_keys)await list(b.wrapped_keys,'auth-fiche-'+await allocate(b,'fiche'));}
+ else if(route==='/api/workspaces/import/clients'||route==='/api/workspaces/clients/import'){
+  for(const sheet of b.sheets||[]){await list(sheet.wrapped_keys,'auth-client-'+await allocate(sheet,'client'));if(sheet.initial_fiche)await list(sheet.initial_fiche.wrapped_keys,'auth-fiche-'+await allocate(sheet.initial_fiche,'fiche'));}
+ }
+ else if((match=route.match(/^\/api\/workspaces\/clients\/([^/]+)\/import\/fiches$/))){for(const sheet of b.sheets||[])await list(sheet.wrapped_keys,'auth-fiche-'+await allocate(sheet,'fiche'));}
+ else if((match=route.match(/^\/api\/workspaces\/(clients|fiches)\/([^/]+)\/share$/))){await sign(b,'auth-'+(match[1]==='clients'?'client':'fiche')+'-'+decodeURIComponent(match[2])+'-'+b.role);}
+ else if((match=route.match(/^\/api\/workspaces\/clients\/([^/]+)\/share-with-fiches$/))){
+  const client={user_id:b.user_id,role:b.role,wrapped_key:b.client_wrapped_key};await sign(client,'auth-client-'+decodeURIComponent(match[1])+'-'+b.role);b.client_admin_signature=client.admin_signature;b.client_signature_context=client.signature_context;
+  for(const fiche of b.fiches||[])await sign(fiche,'auth-fiche-'+fiche.id+'-'+(fiche.role||'member'),b.user_id,fiche.role||'member');
+ }
+ else if(route==='/api/drive/drives'){if(b.wrapped_keys)await list(b.wrapped_keys,'auth-drive-'+await allocate(b,'drive'));}
+ else if((match=route.match(/^\/api\/drive\/drives\/([^/]+)\/(my-key|personal-bootstrap-key|share)$/))){
+  const drive=decodeURIComponent(match[1]);
+  if(match[2]!=='share')await list(b.wrapped_keys,'auth-drive-'+drive);
+  else{const meta=await jsonFetch('/api/drive/drives/'+encodeURIComponent(drive)+'/crypto');await sign(b,'auth-drive-'+drive+'-'+b.role,b.user_id,b.role,meta.epoch);}
+ }
+ else if(route==='/api/chat/conversations'){if(b.wrapped_keys)await list(b.wrapped_keys,'auth-conv-'+await allocate(b,'conv'));}
+ else if((match=route.match(/^\/api\/chat\/contacts\/([^/]+)\/accept$/))){if(b.conv_wrapped_keys){b.conv_id=await allocate({id:b.conv_id},'conv');await list(b.conv_wrapped_keys,'auth-conv-'+b.conv_id);}}
+ else if((match=route.match(/^\/api\/chat\/conversations\/([^/]+)\/(members|attach)$/))){
+  const conv=decodeURIComponent(match[1]);await list(b.add,'auth-conv-'+conv);await list(b.wrapped_keys,'auth-conv-'+conv);
+  if(b.wrapped_key)await sign(b,'auth-conv-'+conv+'-member',state.userID,'member');
+ }
+ else if((match=route.match(/^\/api\/chat\/calls\/([^/]+)\/(transfer|merge|invite)$/))){
+  const info=await jsonFetch('/api/chat/calls/'+match[1]+'/key-context');
+  if(match[2]==='invite')await sign(b,info.guest_authorization,b.target_user_id,'member');
+  else await list(b.wrapped_keys,'auth-conv-'+(b.target_conv_id||info.conv_id));
+ }
+ else if(route.startsWith('/api/mail/')){
+  let mailbox;
+  const known=route.match(/\/mailboxes\/([^/]+)\/(my-key|members)$/);
+  if(known)mailbox=decodeURIComponent(known[1]);
+  else if(b.wrapped_keys)mailbox=await allocate(b,'mailbox');
+  if(mailbox)await list(b.wrapped_keys,'auth-mailbox-'+mailbox);
+ }
+ return b;
+}
+
 export async function jsonFetch(path, body) {
   const headers = {};
   const csrf = getCsrfToken();
@@ -262,7 +397,7 @@ export async function jsonFetch(path, body) {
   const method = (body && body.__method) || (isJSON ? "POST" : "GET");
   const opts = { method, credentials: "same-origin", headers };
   if (isJSON) {
-    const copy = { ...body };
+    const copy = await prepareResourceRequest(path,body);
     delete copy.__csrf;
     delete copy.__method;
     delete copy.__bootstrap;
@@ -271,7 +406,9 @@ export async function jsonFetch(path, body) {
   const res = await fetch(path, opts);
   if (!res.ok) {
     const text = await res.text().catch(() => "");
-    throw new Error(`SecureAuth: ${path} -> ${res.status} ${text}`);
+    let data;try{data=JSON.parse(text);}catch{}
+    if([401,403].includes(res.status) && ["session_invalid","session_expired"].includes(data?.error)) document.dispatchEvent(new CustomEvent("session-expired"));
+    const e=new Error(data?.message || `SecureAuth: ${path} -> ${res.status} ${text}`);e.status=res.status;e.body=data;throw e;
   }
   const ct = res.headers.get("content-type") || "";
   return ct.includes("application/json") ? res.json() : res.text();
@@ -283,6 +420,13 @@ export async function jsonFetch(path, body) {
 
 function newOpaqueState() {
   return createClientState({ context: OPAQUE_CONTEXT });
+}
+
+function requiredServerId() {
+  if (typeof state.serverId !== "string" || !state.serverId.length) {
+    throw new Error("SecureAuth: server identity is unavailable");
+  }
+  return state.serverId;
 }
 
 function opaqueStartReg(clientState, password) {
@@ -299,7 +443,7 @@ function opaqueFinishReg(
     clientState,
     registrationResponseBytes,
     utf8(username),
-    utf8(state.serverId || "secureauth"),
+    utf8(requiredServerId()),
     { ksfSalt, ksfParams: KSF_PARAMS, ksfLength: KSF_LENGTH },
   );
   const registrationRecord = concat(
@@ -324,7 +468,7 @@ async function opaqueFinishLog(
   return await opaqueFinishLogin({
     state: clientState,
     serverResponseMessage: loginResponseBytes,
-    serverIdentity: encoder.encode(state.serverId || "secureauth"),
+    serverIdentity: encoder.encode(requiredServerId()),
     clientIdentity: encoder.encode(username),
     context: OPAQUE_CONTEXT,
     options: { ksfSalt, ksfParams: KSF_PARAMS, ksfLength: KSF_LENGTH },
@@ -384,6 +528,14 @@ async function resolveMasterkey(authId) {
     authorizationId: authId,
   });
   const wrapped = b64decode(res.wrappedKey);
+  if(res.authorizationId!==authId || !res.adminSignature || !res.signerPublicKey)throw new Error("SecureAuth: enveloppe non verifiable.");
+  if(res.signatureVersion!==3)throw new Error('SecureAuth: format de signature non pris en charge.');
+  const ctx=JSON.parse(res.signatureContext),expectedHost=new URL(import.meta.url).host.toLowerCase();
+  const expectedRole=authId.endsWith('-admin')?'admin':authId.endsWith('-member')?'member':'authorization';
+  if(!Array.isArray(ctx)||ctx.length!==7||ctx[0]!=='sealspace-key-v3'||ctx[1]!==expectedHost||ctx[2]!==authId||ctx[3]!==state.userID||ctx[3]!==res.recipientId||ctx[4]!==expectedRole||ctx[5]!==res.keyVersion||ctx[6]!==res.wrappedKey)throw new Error('SecureAuth: contexte d enveloppe invalide.');
+  const signed=utf8(res.signatureContext);
+  const signingPub=await crypto.subtle.importKey("spki",b64decode(res.signerPublicKey),{name:"RSA-PSS",hash:"SHA-256"},false,["verify"]);
+  if(!await crypto.subtle.verify({name:"RSA-PSS",saltLength:32},signingPub,b64decode(res.adminSignature),signed))throw new Error("SecureAuth: signature d enveloppe invalide.");
   const masterkey = await rsaUnwrapMasterkey(wrapped, state.rsaPrivateKey);
   state.masterkeyCache[authId] = masterkey;
   return masterkey;
@@ -392,7 +544,7 @@ async function resolveMasterkey(authId) {
 async function ensureOwnRsaPublicKey() {
   if (state.rsaPublicKey) return state.rsaPublicKey;
   try {
-    const users = await jsonFetch("/api/getusers", {});
+    const users = await jsonFetch("/api/user-directory");
     const me = (users.users || []).find((u) => u.username === state.userID);
     if (me) {
       state.rsaPublicKey = await crypto.subtle.importKey(
@@ -408,7 +560,7 @@ async function ensureOwnRsaPublicKey() {
   }
   if (!state.rsaPublicKey) {
     throw new Error(
-      "SecureAuth: RSA public key unavailable — cannot wrap a masterkey. " +
+      "SecureAuth: RSA public key unavailable - cannot wrap a masterkey. " +
         "Grant the `user.read` authorization to this account.",
     );
   }
@@ -428,12 +580,11 @@ export const SecureAuth = {
     state.initPromise = (async () => {
       assertSecureContext();
 
-      try {
-        const idRes = await jsonFetch("/api/server-id");
-        state.serverId = idRes.serverId;
-      } catch (e) {
-        console.warn("secureauth: could not fetch server-id", e);
+      const idRes = await jsonFetch("/api/server-id");
+      if (typeof idRes.serverId !== "string" || !idRes.serverId.length) {
+        throw new Error("SecureAuth: server identity is unavailable");
       }
+      state.serverId = idRes.serverId;
 
       try {
         const res = await fetch("/api/tls-server-end-point", {
@@ -452,10 +603,16 @@ export const SecureAuth = {
         state.tlsEndPoint = new Uint8Array(0);
       }
 
-      await this._maybeBootstrap();
+      if(!_options.skipBootstrap)await this._maybeBootstrap();
       return this;
     })();
-    return state.initPromise;
+    const attempt = state.initPromise;
+    try {
+      return await attempt;
+    } catch (error) {
+      if (state.initPromise === attempt) state.initPromise = null;
+      throw error;
+    }
   },
 
   async _maybeBootstrap() {
@@ -498,10 +655,20 @@ export const SecureAuth = {
         );
       }
 
+      await this.completeInitialKeys();
+      console.info("secureauth: first-admin bootstrap complete.");
+    } finally {
+      state.bootstrapInProgress = false;
+    }
+  },
+
+  async completeInitialKeys(){
+    await this._ensureInit();
       const pendingRes = await fetch("/api/bootstrap/masterkeys-pending", {
         credentials: "same-origin",
         headers: { "X-CSRF-Token": getCsrfToken() || "" },
       });
+      if(pendingRes.status===410)return;
       if (!pendingRes.ok) {
         throw new Error("SecureAuth: bootstrap masterkeys-pending failed");
       }
@@ -512,7 +679,7 @@ export const SecureAuth = {
       const signKey = state.rsaSigningKey;
       if (!signKey) {
         throw new Error(
-          "SecureAuth: bootstrap is missing the RSA signing key — " +
+          "SecureAuth: bootstrap is missing the RSA signing key - " +
             "login did not load the per-user key material.",
         );
       }
@@ -536,16 +703,12 @@ export const SecureAuth = {
           "Content-Type": "application/json",
           "X-CSRF-Token": getCsrfToken() || "",
         },
-        body: JSON.stringify({ wrappedKeys }),
+        body: JSON.stringify(await prepareResourceRequest("/api/bootstrap/first-user",{wrappedKeys})),
       });
       if (!commitRes.ok) {
         const t = await commitRes.text().catch(() => "");
         throw new Error("SecureAuth: bootstrap/first-user failed: " + t);
       }
-      console.info("secureauth: first-admin bootstrap complete.");
-    } finally {
-      state.bootstrapInProgress = false;
-    }
   },
 
   async _ensureInit() {
@@ -561,6 +724,7 @@ export const SecureAuth = {
   // login
   // -------------------------------------------------------------------------
   async login(username, password) {
+    await forgetUnlockedSession();
     assertSecureContext();
     await this._ensureInit();
 
@@ -646,10 +810,9 @@ export const SecureAuth = {
 
     // Normal login: derive the RSA decryption key directly from the raw
     // export key, then zeroise everything.
-    await loadAndImportPrivateKeys((salt, info, length) =>
-      Promise.resolve(hkdfSha256(exportKey, salt, info, length)),
-    );
-    zeroise(exportKey, sessionKey, clientEphPriv, macKey);
+    try{await loadAndImportPrivateKeys((salt,info,length)=>Promise.resolve(hkdfSha256(exportKey,salt,info,length)));}
+    catch(error){await forgetUnlockedSession();throw error;}
+    finally{zeroise(exportKey,sessionKey,clientEphPriv,macKey);}
 
     return {
       sessionId: state.sessionId,
@@ -734,6 +897,7 @@ export const SecureAuth = {
 
       zeroise(state.pendingExportKey);
       state.pendingExportKey = null;
+      await forgetReloadSession();
       zeroise(state.sessionKeyRaw);
       zeroise(state.rsaPrivateKeyPkcs8, state.rsaSigningKeyPkcs8);
       state.sessionKeyRaw = null;
@@ -867,14 +1031,18 @@ export const SecureAuth = {
   // -------------------------------------------------------------------------
   // users
   // -------------------------------------------------------------------------
-  async deleteUser(userId) {
-    return jsonFetch("/api/deleteuser", { userId });
+  async deleteUser(userId,opts={}){
+    const token=opts.reauthPassword?await this.reauthenticate(opts.reauthPassword):state.reauthToken;
+    if(!token)throw new Error('Re-authentication required');
+    const res=await fetch('/api/deleteuser',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json','X-CSRF-Token':getCsrfToken(),'X-Reauth-Token':token},body:JSON.stringify({userId})});
+    state.reauthToken=null;if(!res.ok)throw new Error(await res.text());return res.json();
   },
   async getUsers() {
     return jsonFetch("/api/getusers", {});
   },
+  async getUserDirectory() { return jsonFetch('/api/user-directory'); },
 
-  // updateUser — changes roles and/or credentials.
+  // updateUser - changes roles and/or credentials.
   //
   // When `changes.password` is set the caller MUST also supply either a
   // cached reauth token (via a prior `reauthenticate`) or `opts.reauthPassword`
@@ -910,7 +1078,7 @@ export const SecureAuth = {
 
       if (!state.rsaPrivateKeyPkcs8) {
         throw new Error(
-          "SecureAuth: cannot re-encrypt RSA private key — PKCS#8 bytes unavailable",
+          "SecureAuth: cannot re-encrypt RSA private key - PKCS#8 bytes unavailable",
         );
       }
 
@@ -1134,9 +1302,9 @@ export const SecureAuth = {
   // reach them.
   //
   // What is NOT exported:
-  //   * masterkeyCache          — re-derivable on demand; omitting it keeps
+  //   * masterkeyCache          - re-derivable on demand; omitting it keeps
   //                               the payload small and short-lived.
-  //   * any CryptoKey object    — not serialisable; only the PKCS#8 bytes
+  //   * any CryptoKey object    - not serialisable; only the PKCS#8 bytes
   //                               are shipped, and the receiver re-imports
   //                               them with extractable=false.
   // -------------------------------------------------------------------------
@@ -1160,7 +1328,14 @@ export const SecureAuth = {
     if (!payload || typeof payload !== "object") return false;
     if (typeof payload.userID !== "string" || payload.userID.length === 0)
       return false;
-    if (typeof payload.rsaPrivateKeyPkcs8 !== "string") return false;
+    if (typeof payload.rsaPrivateKeyPkcs8 !== "string" || typeof payload.rsaSigningKeyPkcs8 !== "string") return false;
+    if (typeof payload.sessionId !== 'string' || !payload.sessionId) return false;
+    try {
+      const live=await jsonFetch('/api/session-context');
+      const digest=new Uint8Array(await crypto.subtle.digest('SHA-256',utf8('sealspace:resume:v1:'+payload.sessionId)));
+      const fingerprint=[...digest].map(b=>b.toString(16).padStart(2,'0')).join('');
+      if(live.username!==payload.userID||live.fingerprint!==fingerprint)return false;
+    }catch{return false;}
 
     // Import into locals first: never half-replace the module's state.
     let newRsaKey, newRsaPkcs8;
@@ -1191,10 +1366,11 @@ export const SecureAuth = {
         );
       } catch {
         newSignPkcs8 = null;
-        newSignKey = null; // signing is optional
+        newSignKey = null;
       }
     }
 
+    if (!newSignKey) { zeroise(newRsaPkcs8,newSignPkcs8); return false; }
     // Commit.
     zeroise(state.sessionKeyRaw);
     zeroise(state.rsaPrivateKeyPkcs8, state.rsaSigningKeyPkcs8);
@@ -1207,12 +1383,13 @@ export const SecureAuth = {
     state.rsaSigningKeyPkcs8 = newSignPkcs8;
     state.rsaSigningKey = newSignKey;
     state.rsaPublicKey = null;
+    state.masterkeyCache = {};
     state.userID = payload.userID;
     state.sessionId = payload.sessionId || null;
 
     // Public key is re-fetched, unchanged from current behaviour.
     try {
-      const users = await jsonFetch("/api/getusers", {});
+      const users = await jsonFetch("/api/user-directory");
       const me = (users.users || []).find((u) => u.username === payload.userID);
       if (me) {
         state.rsaPublicKey = await crypto.subtle.importKey(
@@ -1228,6 +1405,7 @@ export const SecureAuth = {
     }
 
     state.initPromise = null;
+    await saveReloadSession();
     return true;
   },
 
@@ -1237,14 +1415,14 @@ export const SecureAuth = {
   },
 
   async userRsaPublicKeyDer(username) {
-    const users = await jsonFetch("/api/getusers", {});
+    const users = await jsonFetch("/api/user-directory");
     const u = (users.users || []).find((x) => x.username === username);
     if (!u) throw new Error("SecureAuth: user not found: " + username);
     return b64decode(u.rsa_public_key);
   },
 
   async getMasterkey(authId) {
-    return resolveMasterkey(authId);
+    return new Uint8Array(await resolveMasterkey(authId));
   },
 
   forgetMasterkey(authId) {
@@ -1320,3 +1498,7 @@ if (typeof window !== "undefined") {
   // importSession, which are intentionally hidden from window.SecureAuth.
   window.__saModule = { SecureAuth };
 }
+
+
+
+export async function unwrapForSession(bytes){return rsaUnwrapMasterkey(bytes,state.rsaPrivateKey);}
