@@ -203,7 +203,7 @@ func (sa *SecureAuth) handleDeviceLoginFinish(w http.ResponseWriter, r *http.Req
 	}
 	pub, ok := parsed.(*ecdsa.PublicKey)
 	if !ok {
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unkkown_device"})
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unknown_device"})
 		return
 	}
 	digest := sha256.Sum256(challenge)
@@ -254,113 +254,112 @@ func (sa *SecureAuth) handleDeviceLoginFinish(w http.ResponseWriter, r *http.Req
 		"deviceId":  deviceID,
 	})
 }
-}
 
 func (sa *SecureAuth) handleDeviceList(w http.ResponseWriter, r *http.Request, sess *sessionInfo) {
-    if r.Method != http.MethodGet {
-        http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-        return
-    }
-    rows, err := sa.db.Query(
-        `SELECT device_id, label, created_at, last_used_at
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	rows, err := sa.db.Query(
+		`SELECT device_id, label, created_at, last_used_at
          FROM `+tblDeviceKeys+` WHERE user_id = $1
          ORDER BY last_used_at DESC NULLS LAST`, sess.UserID,
-    )
-    if err != nil {
-        http.Error(w, "internal error", http.StatusInternalServerError)
-        return
-    }
-    defer rows.Close()
-    type deviceEntry struct {
-        DeviceID   string `json:"deviceId"`
-        Label      string `json:"label"`
-        CreatedAt  string `json:"createdAt"`
-        LastUsedAt string `json:"lastUsedAt"`
-    }
-    devices := []deviceEntry{}
-    for rows.Next() {
-        var d deviceEntry
-        var label sql.NullString
-        var createdAt time.Time
-        var lastUsed sql.NullTime
-        if err := rows.Scan(&d.DeviceID, &label, &createdAt, &lastUsed); err != nil {
-            http.Error(w, "internal error", http.StatusInternalServerError)
-            return
-        }
-        d.Label = label.String
-        d.CreatedAt = createdAt.Format(time.RFC3339)
-        d.LastUsedAt = lastUsed.Time.Format(time.RFC3339)
-        devices = append(devices, d)
-    }
-    writeJSON(w, http.StatusOK, map[string]interface{}{"devices": devices})
+	)
+	if err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	defer rows.Close()
+	type deviceEntry struct {
+		DeviceID   string `json:"deviceId"`
+		Label      string `json:"label"`
+		CreatedAt  string `json:"createdAt"`
+		LastUsedAt string `json:"lastUsedAt"`
+	}
+	devices := []deviceEntry{}
+	for rows.Next() {
+		var d deviceEntry
+		var label sql.NullString
+		var createdAt time.Time
+		var lastUsed sql.NullTime
+		if err := rows.Scan(&d.DeviceID, &label, &createdAt, &lastUsed); err != nil {
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		d.Label = label.String
+		d.CreatedAt = createdAt.Format(time.RFC3339)
+		d.LastUsedAt = lastUsed.Time.Format(time.RFC3339)
+		devices = append(devices, d)
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"devices": devices})
 }
 
 func (sa *SecureAuth) handleDeviceRotate(w http.ResponseWriter, r *http.Request, sess *sessionInfo) {
-    if r.Method != http.MethodPost {
-        http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-        return
-    }
-    var req struct {
-        OldDeviceID string `json:"oldDeviceId"`
-        PublicKey   string `json:"publicKey"`
-        Label       string `json:"label"`
-    }
-    if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-        http.Error(w, "bad request", http.StatusBadRequest)
-        return
-    }
-    pub, spki, err := parseDevicePublicKey(req.PublicKey)
-    if err != nil || pub == nil {
-        http.Error(w, "bad request", http.StatusBadRequest)
-        return
-    }
-    newID := deviceKeyID(spki)
-    label := req.Label
-    if len(label) > 128 {
-        label = label[:128]
-    }
-    res, err := sa.db.Exec(
-        `UPDATE `+tblDeviceKeys+`
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		OldDeviceID string `json:"oldDeviceId"`
+		PublicKey   string `json:"publicKey"`
+		Label       string `json:"label"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	pub, spki, err := parseDevicePublicKey(req.PublicKey)
+	if err != nil || pub == nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	newID := deviceKeyID(spki)
+	label := req.Label
+	if len(label) > 128 {
+		label = label[:128]
+	}
+	res, err := sa.db.Exec(
+		`UPDATE `+tblDeviceKeys+`
          SET device_id = $1, public_key = $2, label = $3, last_used_at = now()
          WHERE device_id = $4 AND user_id = $5`,
-        newID, spki, label, req.OldDeviceID, sess.UserID,
-    )
-    if err != nil {
-        http.Error(w, "internal error", http.StatusInternalServerError)
-        return
-    }
-    if n, _ := res.RowsAffected(); n == 0 {
-        writeJSON(w, http.StatusConflict, map[string]string{"error": "unknown_device"})
-        return
-    }
-    sa.appendAudit(sess.UserID, "device-rotate", req.OldDeviceID+"->"+newID, "allow", sa.clientIP(r), label)
-    writeJSON(w, http.StatusOK, map[string]string{"deviceId": newID})
+		newID, spki, label, req.OldDeviceID, sess.UserID,
+	)
+	if err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "unknown_device"})
+		return
+	}
+	sa.appendAudit(sess.UserID, "device-rotate", req.OldDeviceID+"->"+newID, "allow", sa.clientIP(r), label)
+	writeJSON(w, http.StatusOK, map[string]string{"deviceId": newID})
 }
 
 func (sa *SecureAuth) handleDeviceRevoke(w http.ResponseWriter, r *http.Request, sess *sessionInfo) {
-    if r.Method != http.MethodPost {
-        http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-        return
-    }
-    var req struct {
-        DeviceID string `json:"deviceId"`
-    }
-    if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.DeviceID == "" {
-        http.Error(w, "bad request", http.StatusBadRequest)
-        return
-    }
-    res, err := sa.db.Exec(
-        `DELETE FROM `+tblDeviceKeys+` WHERE device_id = $1 AND user_id = $2`,
-        req.DeviceID, sess.UserID,
-    )
-    if err != nil {
-        http.Error(w, "internal error", http.StatusInternalServerError)
-        return
-    }
-    if n, _ := res.RowsAffected(); n == 0 {
-        writeJSON(w, http.StatusNotFound, map[string]string{"error": "unknown_device"})
-        return
-    }
-    sa.appendAudit(sess.UserID, "device-revoke", req.DeviceID, "allow", sa.clientIP(r), "")
-    writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		DeviceID string `json:"deviceId"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.DeviceID == "" {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	res, err := sa.db.Exec(
+		`DELETE FROM `+tblDeviceKeys+` WHERE device_id = $1 AND user_id = $2`,
+		req.DeviceID, sess.UserID,
+	)
+	if err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "unknown_device"})
+		return
+	}
+	sa.appendAudit(sess.UserID, "device-revoke", req.DeviceID, "allow", sa.clientIP(r), "")
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }

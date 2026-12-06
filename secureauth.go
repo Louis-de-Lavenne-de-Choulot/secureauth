@@ -1609,9 +1609,9 @@ func SecureAuthAndCommHandler(sa *SecureAuth, mux *http.ServeMux) http.Handler {
 	mux.HandleFunc("/api/device/register", sa.wrap(sa.loadSession(sa.handleDeviceRegister), true))
 	mux.HandleFunc("/api/device/login/init", sa.wrap(sa.handleDeviceLoginInit, false))
 	mux.HandleFunc("/api/device/login/finish", sa.wrap(sa.handleDeviceLoginFinish, false))
-mux.HandleFunc("/api/device/list", sa.wrap(sa.loadSession(sa.handleDeviceList), false))
-mux.HandleFunc("/api/device/rotate", sa.wrap(sa.loadSession(sa.handleDeviceRotate), true))
-mux.HandleFunc("/api/device/revoke", sa.wrap(sa.loadSession(sa.handleDeviceRevoke), true))
+	mux.HandleFunc("/api/device/, sa.wrap(sa.loadSession(sa.handleDeviceList), false))
+	mux.HandleFunc("/api/device/, sa.wrap(sa.loadSession(sa.handleDeviceRotate), true))
+	mux.HandleFunc("/api/device/, sa.wrap(sa.loadSession(sa.handleDeviceRevoke), true))
 
 	mux.HandleFunc("/api/reauth/init", sa.wrap(sa.handleReauthInit, true))
 	mux.HandleFunc("/api/reauth/finish", sa.wrap(sa.handleReauthFinish, true))
