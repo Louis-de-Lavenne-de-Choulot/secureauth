@@ -431,6 +431,22 @@ func (sa *SecureAuth) createTables() error {
 			expires_at TIMESTAMPTZ NOT NULL,
 			used BOOLEAN NOT NULL DEFAULT FALSE
 		)`,
+		`CREATE TABLE IF NOT EXISTS ` + tblDeviceKeys + ` (
+			device_id TEXT PRIMARY KEY,
+			user_id TEXT NOT NULL,
+			public_key BYTEA NOT NULL,
+			label TEXT,
+			created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+			last_used_at TIMESTAMPTZ
+		)`,
+		`CREATE TABLE IF NOT EXISTS ` + tblDeviceChallenges + ` (
+			id TEXT PRIMARY KEY,
+			user_id TEXT NOT NULL,
+			device_id TEXT NOT NULL,
+			challenge BYTEA NOT NULL,
+			created_at TIMESTAMPTZ NOT NULL,
+			expires_at TIMESTAMPTZ NOT NULL
+		)`,
 	}
 	for _, s := range stmts {
 		if _, err := sa.db.Exec(s); err != nil {
@@ -799,6 +815,7 @@ func (sa *SecureAuth) gcExpiredRows() {
 				now,
 			)
 			_, _ = sa.db.Exec(`DELETE FROM `+tblSessions+` WHERE expires_at < $1`, now)
+			_, _ = sa.db.Exec(`DELETE FROM `+tblDeviceChallenges+` WHERE expires_at < $1`, now)
 		}
 	}
 }
@@ -1588,6 +1605,13 @@ func SecureAuthAndCommHandler(sa *SecureAuth, mux *http.ServeMux) http.Handler {
 	mux.HandleFunc("/api/register/init", sa.wrap(sa.handleRegisterInit, false))
 	mux.HandleFunc("/api/login/init", sa.wrap(sa.handleLoginInit, false))
 	mux.HandleFunc("/api/login2", sa.wrap(sa.handleLogin2, false))
+
+	mux.HandleFunc("/api/device/register", sa.wrap(sa.loadSession(sa.handleDeviceRegister), true))
+	mux.HandleFunc("/api/device/login/init", sa.wrap(sa.handleDeviceLoginInit, false))
+	mux.HandleFunc("/api/device/login/finish", sa.wrap(sa.handleDeviceLoginFinish, false))
+mux.HandleFunc("/api/device/list", sa.wrap(sa.loadSession(sa.handleDeviceList), false))
+mux.HandleFunc("/api/device/rotate", sa.wrap(sa.loadSession(sa.handleDeviceRotate), true))
+mux.HandleFunc("/api/device/revoke", sa.wrap(sa.loadSession(sa.handleDeviceRevoke), true))
 
 	mux.HandleFunc("/api/reauth/init", sa.wrap(sa.handleReauthInit, true))
 	mux.HandleFunc("/api/reauth/finish", sa.wrap(sa.handleReauthFinish, true))
